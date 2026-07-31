@@ -1,0 +1,13 @@
+my_dbt_project:
+  target: dev
+  outputs:
+    dev:
+      type: spark
+      method: thrift          # JDBC/Thrift connection to Spark Thrift Server (no http, no session)
+      host: spark-thrift       # docker-compose service name of the Thrift Server
+      port: 10000
+      user: dbt
+      schema: default
+      connect_retries: 5
+      connect_timeout: 10
+      # No auth configured on the Thrift Server in this lab (open for localhost dev only).

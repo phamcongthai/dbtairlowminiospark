@@ -1,0 +1,216 @@
+x-spark-env: &spark-env
+  AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+  AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+  SPARK_VERSION_RUNTIME: ${SPARK_VERSION}
+
+x-spark-common: &spark-common
+  build:
+    context: ./spark
+    args:
+      SPARK_VERSION: ${SPARK_VERSION}
+      HADOOP_VERSION: ${HADOOP_VERSION}
+      AWS_SDK_BUNDLE_VERSION: ${AWS_SDK_BUNDLE_VERSION}
+  image: lakehouse-lab/spark:${SPARK_VERSION}
+  volumes:
+    - ./spark/jars:/opt/spark/jars-extra:ro
+  networks:
+    - lakehouse-net
+  depends_on:
+    minio-init:
+      condition: service_completed_successfully
+
+x-airflow-common: &airflow-common
+  build:
+    context: ./airflow
+  image: lakehouse-lab/airflow:3.3.0
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${_AIRFLOW_DB_USER}:${_AIRFLOW_DB_PASSWORD}@airflow-postgres/${_AIRFLOW_DB_NAME}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__BASE_URL: "http://airflow-apiserver:8080"
+    # Every component (scheduler, dag-processor, and each task subprocess)
+    # talks to the API server over the network, not just the browser does.
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://airflow-apiserver:8080/execution/"
+    # Airflow 3.1+ defaults to Simple Auth Manager (dev/test only). This just
+    # registers the "admin" username with the admin role; its password is
+    # auto-generated on first boot — see README for how to retrieve it.
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "${AIRFLOW_ADMIN_USER}:admin"
+    # dbt's logs/target dirs must NOT live under the bind-mounted ./dbt folder:
+    # the `dbt` container writes there as root, Airflow runs as AIRFLOW_UID,
+    # and the resulting permission mismatch makes dbt fail with EACCES. Keep
+    # Airflow's dbt runs self-contained instead.
+    DBT_LOG_PATH: /tmp/dbt_logs
+    DBT_TARGET_PATH: /tmp/dbt_target
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - airflow_logs:/opt/airflow/logs
+    - ./dbt:/opt/airflow/dbt
+  user: "${AIRFLOW_UID}:0"
+  networks:
+    - lakehouse-net
+  depends_on:
+    airflow-postgres:
+      condition: service_healthy
+
+services:
+  # ---------------------------------------------------------------- MinIO --
+  minio:
+    image: minio/minio:latest
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Console UI
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - lakehouse-net
+
+  # Creates the `lakehouse` bucket once, then exits.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD} &&
+      mc mb -p local/${MINIO_BUCKET} || true &&
+      mc anonymous set download local/${MINIO_BUCKET} || true
+      "
+    networks:
+      - lakehouse-net
+
+  # ---------------------------------------------------------------- Spark --
+  spark-master:
+    <<: *spark-common
+    environment:
+      <<: *spark-env
+      SPARK_MODE: master
+    ports:
+      - "7077:7077"   # master RPC
+      - "8080:8080"   # master web UI
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  spark-worker:
+    <<: *spark-common
+    environment:
+      <<: *spark-env
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+    ports:
+      - "8081:8081"   # worker web UI
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  spark-thrift:
+    <<: *spark-common
+    environment:
+      <<: *spark-env
+      SPARK_MODE: thrift
+      SPARK_MASTER_URL: spark://spark-master:7077
+    ports:
+      - "10000:10000"   # Thrift JDBC/ODBC port
+    volumes:
+      - ./spark/jars:/opt/spark/jars-extra:ro
+      - spark_metastore:/opt/spark/metastore
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      spark-worker:
+        condition: service_started
+
+  # ------------------------------------------------------------------ dbt --
+  dbt:
+    build:
+      context: ./dbt
+    image: lakehouse-lab/dbt:1.9
+    volumes:
+      - ./dbt/my_dbt_project:/usr/app/my_dbt_project
+      - ./dbt/profiles.yml:/root/.dbt/profiles.yml:ro
+    working_dir: /usr/app/my_dbt_project
+    networks:
+      - lakehouse-net
+    depends_on:
+      spark-thrift:
+        condition: service_started
+
+  # -------------------------------------------------------------- Airflow --
+  airflow-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${_AIRFLOW_DB_USER}
+      POSTGRES_PASSWORD: ${_AIRFLOW_DB_PASSWORD}
+      POSTGRES_DB: ${_AIRFLOW_DB_NAME}
+    volumes:
+      - airflow_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - lakehouse-net
+
+  # Runs `airflow db migrate` once. Simple Auth Manager creates the admin
+  # user itself on first api-server boot (see AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS
+  # above) — there is no `airflow users create` under Simple Auth Manager.
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - "airflow db migrate"
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "8082:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+networks:
+  lakehouse-net:
+    name: lakehouse-net
+
+volumes:
+  minio_data:
+  spark_metastore:
+  airflow_pg_data:
+  airflow_logs:
